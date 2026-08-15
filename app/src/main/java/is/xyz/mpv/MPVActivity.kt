@@ -311,6 +311,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         with (BackgroundPlaybackService) {
             mediaToken = mediaSession?.sessionToken
             thumbnailChanged = {
+                psc.metadataChanged()
                 updateMediaSession()
             }
         }
@@ -462,6 +463,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         else
             BackgroundPlaybackService.thumbnail = null
         // media session uses the same thumbnail
+        psc.metadataChanged()
         updateMediaSession()
 
         if (shouldBackground && !isPlayingAudioOnly()) {
@@ -2086,6 +2088,10 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
     override fun event(eventId: Int) {
         if (eventId == MpvEvent.MPV_EVENT_END_FILE) {
             psc.eof()
+            updateMediaSession()
+        } else if (eventId == MpvEvent.MPV_EVENT_SEEK) {
+            // make sure observers of the media session learn the new position
+            psc.seeked()
             updateMediaSession()
         }
 
