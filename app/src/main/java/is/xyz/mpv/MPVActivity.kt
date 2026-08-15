@@ -567,6 +567,8 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         stopServiceHandler.postDelayed(stopServiceRunnable, 1000L)
 
         refreshUi()
+        // in case a reconfig was missed while we were not in the foreground
+        updateSurfaceFrameRate()
 
         super.onResume()
     }
@@ -1928,7 +1930,10 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
     private fun eventPropertyUi(property: String, value: String, metaUpdated: Boolean) {
         if (!activityIsForeground) return
         when (property) {
-            "speed" -> updateSpeedButton()
+            "speed" -> {
+                updateSpeedButton()
+                updateSurfaceFrameRate() // frame rate scales with speed
+            }
         }
         if (metaUpdated)
             updateMetadataDisplay()
@@ -1936,7 +1941,32 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
 
     private fun eventUi(eventId: Int) {
         if (!activityIsForeground) return
-        // empty
+        when (eventId) {
+            MpvEvent.MPV_EVENT_VIDEO_RECONFIG -> updateSurfaceFrameRate()
+        }
+    }
+
+    /**
+     * Tells the OS the frame rate of the video being displayed so the display
+     * refresh rate can be adjusted to match (which can save considerable power),
+     * only if this is possible seamlessly.
+     */
+    private fun updateSurfaceFrameRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
+            return
+        val surface = player.holder.surface
+        if (surface == null || !surface.isValid)
+            return
+        val fps = ((MPVLib.getPropertyDouble("container-fps") ?: 0.0) * psc.speed).toFloat()
+        if (fps <= 0f) {
+            surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+        else
+            surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
     }
 
     override fun eventProperty(property: String) {
