@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Parcelable
+import android.os.SystemClock
 import android.os.storage.StorageManager
 import android.provider.Settings
 import android.support.v4.media.MediaMetadataCompat
@@ -327,56 +328,103 @@ internal object Utils {
         /** duration in seconds */
         val durationSec get() = (duration / 1000f).roundToInt()
 
+        /* Since observers of the media session can extrapolate the playback position
+         * themselves there is no need to send them updates every second, so track
+         * which parts actually need to be rewritten. */
+        private var metaDirty = true
+        private var stateDirty = true
+        /** state last written to the media session */
+        private var writtenState = PlaybackStateCompat.STATE_NONE
+        /** position last written to the media session */
+        private var writtenPosition = -1L
+        /** <code>elapsedRealtime</code> at the time of the last state write */
+        private var writtenTime = 0L
+
         /** callback for properties of type <code>MPV_FORMAT_NONE</code> */
+        @Synchronized
         fun update(property: String): Boolean {
-            return meta.update(property)
+            if (!meta.update(property))
+                return false
+            metaDirty = true
+            return true
         }
 
         /** callback for properties of type <code>MPV_FORMAT_STRING</code> */
+        @Synchronized
         fun update(property: String, value: String): Boolean {
-            if (meta.update(property, value))
+            if (meta.update(property, value)) {
+                metaDirty = true
                 return true
+            }
             when (property) {
-                "speed" -> speed = value.toFloat()
+                "speed" -> { speed = value.toFloat(); stateDirty = true }
                 else -> return false
             }
             return true
         }
 
         /** callback for properties of type <code>MPV_FORMAT_FLAG</code> */
+        @Synchronized
         fun update(property: String, value: Boolean): Boolean {
             when (property) {
                 "pause" -> pause = value
                 "paused-for-cache" -> cachePause = value
                 else -> return false
             }
+            stateDirty = true
             return true
         }
 
         /** callback for properties of type <code>MPV_FORMAT_INT64</code> */
+        @Synchronized
         fun update(property: String, value: Long): Boolean {
             when (property) {
                 "time-pos" -> position = value * 1000
-                "playlist-pos" -> playlistPos = value.toInt()
-                "playlist-count" -> playlistCount = value.toInt()
+                "playlist-pos" -> { playlistPos = value.toInt(); stateDirty = true }
+                "playlist-count" -> { playlistCount = value.toInt(); stateDirty = true }
                 else -> return false
             }
             return true
         }
 
         /** callback for properties of type <code>MPV_FORMAT_DOUBLE</code> */
+        @Synchronized
         fun update(property: String, value: Double): Boolean {
             when (property) {
-                "duration/full" -> duration = ceil(value * 1000.0).coerceAtLeast(0.0).toLong()
+                "duration/full" -> {
+                    val new = ceil(value * 1000.0).coerceAtLeast(0.0).toLong()
+                    // quantize updates so live streams (whose duration grows every
+                    // second) don't cause continuous metadata rewrites
+                    if (duration <= 0 || new <= 0 || abs(new - duration) >= 10000) {
+                        metaDirty = true
+                        stateDirty = true // seekability could have changed
+                    }
+                    duration = new
+                }
                 else -> return false
             }
             return true
         }
 
         /** reset playback data when a file ends */
+        @Synchronized
         fun eof() {
             position = -1L
             duration = 0L
+            metaDirty = true
+            stateDirty = true
+        }
+
+        /** tell the next <code>write()</code> that the thumbnail changed */
+        @Synchronized
+        fun metadataChanged() {
+            metaDirty = true
+        }
+
+        /** tell the next <code>write()</code> that a seek happened */
+        @Synchronized
+        fun seeked() {
+            stateDirty = true
         }
 
         private val mediaMetadataBuilder = MediaMetadataCompat.Builder()
@@ -399,13 +447,14 @@ internal object Utils {
             }
         }
 
-        private fun buildPlaybackState(): PlaybackStateCompat {
-            val stateInt = when {
-                position < 0 || duration <= 0 -> PlaybackStateCompat.STATE_NONE
-                cachePause -> PlaybackStateCompat.STATE_BUFFERING
-                pause -> PlaybackStateCompat.STATE_PAUSED
-                else -> PlaybackStateCompat.STATE_PLAYING
-            }
+        private fun currentState(): Int = when {
+            position < 0 || duration <= 0 -> PlaybackStateCompat.STATE_NONE
+            cachePause -> PlaybackStateCompat.STATE_BUFFERING
+            pause -> PlaybackStateCompat.STATE_PAUSED
+            else -> PlaybackStateCompat.STATE_PLAYING
+        }
+
+        private fun buildPlaybackState(stateInt: Int): PlaybackStateCompat {
             var actions = PlaybackStateCompat.ACTION_PLAY or
                     PlaybackStateCompat.ACTION_PLAY_PAUSE or
                     PlaybackStateCompat.ACTION_PAUSE or
@@ -426,13 +475,35 @@ internal object Utils {
             }
         }
 
-        fun write(session: MediaSessionCompat, includeThumb: Boolean = true) {
-            with (session) {
-                setMetadata(buildMediaMetadata(includeThumb))
-                val ps = buildPlaybackState()
-                isActive = ps.state != PlaybackStateCompat.STATE_NONE
-                setPlaybackState(ps)
+        @Synchronized
+        fun write(session: MediaSessionCompat) {
+            val now = SystemClock.elapsedRealtime()
+            val stateInt = currentState()
+            if (stateInt != writtenState)
+                stateDirty = true
+            if (!stateDirty && writtenPosition >= 0) {
+                // detect seeks: check if the position deviates from what observers
+                // will have extrapolated from the last written state
+                val expected = if (pause || cachePause)
+                    writtenPosition
+                else
+                    writtenPosition + ((now - writtenTime) * speed).toLong()
+                if (abs(position - expected) > 2000)
+                    stateDirty = true
+            }
+            if (metaDirty) {
+                session.setMetadata(buildMediaMetadata(true))
+                metaDirty = false
+            }
+            if (stateDirty) {
+                val ps = buildPlaybackState(stateInt)
+                session.isActive = stateInt != PlaybackStateCompat.STATE_NONE
+                session.setPlaybackState(ps)
                 //setQueue(listOf()) TODO
+                writtenState = stateInt
+                writtenPosition = position
+                writtenTime = now
+                stateDirty = false
             }
         }
     }
