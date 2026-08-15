@@ -193,6 +193,8 @@ class BackgroundPlaybackService : Service(), MPVLib.EventObserver {
     companion object {
         /* thumbnail to display alongside the permanent notification */
         var thumbnail: Bitmap? = null
+        /* path of the file the thumbnail was grabbed from */
+        private var thumbnailPath: String? = null
         /* Set by MPVActivity; for connecting the notification to the media session */
         var mediaToken: MediaSessionCompat.Token? = null
         /* Set by MPVActivity; to notify on thumbnail changes */
@@ -214,11 +216,20 @@ class BackgroundPlaybackService : Service(), MPVLib.EventObserver {
         }
 
         fun grabThumbnail() {
+            val path = MPVLib.getPropertyString("path")
             val fmt = MPVLib.getPropertyString("video-format")
-            thumbnail = if (fmt.isNullOrEmpty())
-                null
-            else
-                MPVLib.grabThumbnail(THUMB_SIZE)
+            if (fmt.isNullOrEmpty()) {
+                // keep the existing thumbnail only if the video track of the same
+                // file was merely deselected (e.g. to save power during background
+                // playback); a different file without video gets no thumbnail
+                val keep = MPVLib.getPropertyString("vid") == "no" &&
+                        path != null && path == thumbnailPath
+                if (!keep)
+                    thumbnail = null
+                return
+            }
+            thumbnail = MPVLib.grabThumbnail(THUMB_SIZE)
+            thumbnailPath = path
         }
 
         private const val TAG = "mpv"

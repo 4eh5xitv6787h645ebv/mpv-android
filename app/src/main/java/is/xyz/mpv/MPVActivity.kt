@@ -371,6 +371,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         // take the background service with us
         stopServiceRunnable.run()
 
+        player.holder.removeCallback(restoreVideoCallback)
         player.removeObserver(this)
         player.destroy()
         super.onDestroy()
@@ -462,6 +463,16 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             BackgroundPlaybackService.thumbnail = null
         // media session uses the same thumbnail
         updateMediaSession()
+
+        if (shouldBackground && !isPlayingAudioOnly()) {
+            // don't waste power decoding video frames nobody can see
+            val current = MPVLib.getPropertyString("vid")
+            if (current != null && current != "no") {
+                backgroundVideoTrack = current
+                backgroundVideoPath = MPVLib.getPropertyString("path")
+                MPVLib.setPropertyString("vid", "no")
+            }
+        }
 
         activityIsForeground = false
         eventUiHandler.removeCallbacksAndMessages(null)
@@ -560,6 +571,15 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         // Init controls to be hidden and view fullscreen
         hideControls()
         readSettings()
+
+        if (backgroundVideoTrack != null) {
+            // restore the video track deselected when backgrounding, but wait
+            // for the surface so that hardware decoding can re-initialize
+            if (player.holder.surface?.isValid == true)
+                restoreBackgroundVideoTrack()
+            else
+                player.holder.addCallback(restoreVideoCallback)
+        }
 
         activityIsForeground = true
         // stop background service with a delay
@@ -673,6 +693,28 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
 
     /** true if we're actually outputting any audio (includes the mute state, but not pausing) */
     private var isPlayingAudio = false
+
+    /** video track ("auto" or an id) deselected for background playback, null if none */
+    private var backgroundVideoTrack: String? = null
+    private var backgroundVideoPath: String? = null
+
+    private val restoreVideoCallback = object : SurfaceHolder.Callback {
+        override fun surfaceCreated(holder: SurfaceHolder) {
+            player.holder.removeCallback(this)
+            restoreBackgroundVideoTrack()
+        }
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+        override fun surfaceDestroyed(holder: SurfaceHolder) {}
+    }
+
+    private fun restoreBackgroundVideoTrack() {
+        val track = backgroundVideoTrack ?: return
+        // the saved id belonged to the old file if the playlist has moved on
+        MPVLib.setPropertyString("vid",
+            if (MPVLib.getPropertyString("path") == backgroundVideoPath) track else "auto")
+        backgroundVideoTrack = null
+        backgroundVideoPath = null
+    }
 
     private var useAudioUI = false
 
@@ -1639,6 +1681,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             return
         useAudioUI = shouldUseAudioUI
         Log.v(TAG, "Audio UI: $useAudioUI")
+        updateKeepScreenOn(psc.pause)
 
         val seekbarGroup = binding.controlsSeekbarGroup
         val buttonGroup = binding.controlsButtonGroup
@@ -1726,7 +1769,12 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         binding.playBtn.setImageResource(r)
 
         updatePiPParams()
-        if (paused) {
+        updateKeepScreenOn(paused)
+    }
+
+    private fun updateKeepScreenOn(paused: Boolean) {
+        // no reason to keep the screen on while only audio is playing
+        if (paused || isPlayingAudioOnly()) {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
